@@ -1,0 +1,423 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Hand Gesture 3D Demo</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+    body {
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      overflow: hidden;
+      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+    }
+    #container {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+    }
+    #canvas3d {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+    }
+    #videoContainer {
+      position: absolute;
+      bottom: 20px;
+      right: 20px;
+      width: 320px;
+      height: 240px;
+      border: 3px solid rgba(255, 255, 255, 0.3);
+      border-radius: 12px;
+      overflow: hidden;
+      box-shadow: 0 8px 32px rgba(0, 0, 0, 0.3);
+    }
+    #webcam {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+    }
+    #overlay {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    #info {
+      position: absolute;
+      top: 20px;
+      left: 20px;
+      background: rgba(0, 0, 0, 0.7);
+      color: white;
+      padding: 20px;
+      border-radius: 12px;
+      font-size: 14px;
+      max-width: 300px;
+      backdrop-filter: blur(10px);
+    }
+    #info h2 {
+      margin-bottom: 12px;
+      color: #00d4ff;
+    }
+    #info ul {
+      list-style: none;
+      padding: 0;
+    }
+    #info li {
+      margin: 8px 0;
+      padding-left: 20px;
+      position: relative;
+    }
+    #info li:before {
+      content: '👉';
+      position: absolute;
+      left: 0;
+    }
+    #status {
+      position: absolute;
+      top: 20px;
+      right: 20px;
+      background: rgba(0, 0, 0, 0.7);
+      color: #00ff00;
+      padding: 12px 20px;
+      border-radius: 8px;
+      font-weight: bold;
+      backdrop-filter: blur(10px);
+    }
+    .loading {
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      color: white;
+      font-size: 24px;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div id="container">
+    <canvas id="canvas3d"></canvas>
+    <div id="videoContainer">
+      <video id="webcam" autoplay playsinline></video>
+      <canvas id="overlay"></canvas>
+    </div>
+    <div id="info">
+      <h2>Hand Gestures</h2>
+      <ul>
+        <li><strong>Open Palm:</strong> Select block</li>
+        <li><strong>Pinch:</strong> Grab & drag</li>
+        <li><strong>Fist:</strong> Explode block</li>
+        <li><strong>Thumbs Up:</strong> Duplicate</li>
+      </ul>
+    </div>
+    <div id="status">Initializing...</div>
+    <div class="loading" id="loading">Loading MediaPipe...</div>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+  <script>
+    // Three.js Setup
+    const canvas3d = document.getElementById('canvas3d');
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+    const renderer = new THREE.WebGLRenderer({ canvas: canvas3d, antialias: true, alpha: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    
+    camera.position.z = 5;
+
+    // Lighting
+    const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+    scene.add(ambientLight);
+    const directionalLight = new THREE.DirectionalLight(0xffffff, 0.8);
+    directionalLight.position.set(5, 10, 5);
+    directionalLight.castShadow = true;
+    scene.add(directionalLight);
+
+    // Create blocks
+    const blocks = [];
+    const colors = [0xff6b6b, 0x4ecdc4, 0xffe66d];
+    
+    for (let i = 0; i < 3; i++) {
+      const geometry = new THREE.BoxGeometry(1, 1, 1);
+      const material = new THREE.MeshStandardMaterial({ 
+        color: colors[i],
+        roughness: 0.5,
+        metalness: 0.2
+      });
+      const block = new THREE.Mesh(geometry, material);
+      block.position.x = (i - 1) * 2;
+      block.position.y = 0;
+      block.castShadow = true;
+      block.userData = { 
+        selected: false, 
+        grabbed: false,
+        originalY: 0,
+        exploding: false,
+        explodeTime: 0
+      };
+      scene.add(block);
+      blocks.push(block);
+    }
+
+    let selectedBlock = null;
+    let grabbedBlock = null;
+
+    // MediaPipe Setup
+    const videoElement = document.getElementById('webcam');
+    const overlayCanvas = document.getElementById('overlay');
+    const overlayCtx = overlayCanvas.getContext('2d');
+    const statusElement = document.getElementById('status');
+    const loadingElement = document.getElementById('loading');
+
+    let handLandmarks = null;
+    let currentGesture = 'none';
+
+    const hands = new Hands({
+      locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+    });
+
+    hands.setOptions({
+      maxNumHands: 1,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.7,
+      minTrackingConfidence: 0.7
+    });
+
+    hands.onResults(onResults);
+
+    // Hand connections for drawing
+    const HAND_CONNECTIONS = [
+      [0, 1], [1, 2], [2, 3], [3, 4],  // Thumb
+      [0, 5], [5, 6], [6, 7], [7, 8],  // Index
+      [0, 9], [9, 10], [10, 11], [11, 12],  // Middle
+      [0, 13], [13, 14], [14, 15], [15, 16],  // Ring
+      [0, 17], [17, 18], [18, 19], [19, 20],  // Pinky
+      [5, 9], [9, 13], [13, 17]  // Palm
+    ];
+
+    function onResults(results) {
+      overlayCtx.save();
+      overlayCtx.clearRect(0, 0, overlayCanvas.width, overlayCanvas.height);
+      
+      if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+        handLandmarks = results.multiHandLandmarks[0];
+        
+        // Draw hand skeleton
+        overlayCtx.strokeStyle = '#00ff00';
+        overlayCtx.lineWidth = 2;
+        
+        // Draw connections
+        HAND_CONNECTIONS.forEach(([start, end]) => {
+          const startPoint = handLandmarks[start];
+          const endPoint = handLandmarks[end];
+          overlayCtx.beginPath();
+          overlayCtx.moveTo(startPoint.x * overlayCanvas.width, startPoint.y * overlayCanvas.height);
+          overlayCtx.lineTo(endPoint.x * overlayCanvas.width, endPoint.y * overlayCanvas.height);
+          overlayCtx.stroke();
+        });
+        
+        // Draw landmarks
+        handLandmarks.forEach((landmark, index) => {
+          const x = landmark.x * overlayCanvas.width;
+          const y = landmark.y * overlayCanvas.height;
+          overlayCtx.beginPath();
+          overlayCtx.arc(x, y, index === 0 ? 6 : 4, 0, 2 * Math.PI);
+          overlayCtx.fillStyle = index === 0 ? '#ff0000' : '#00ff00';
+          overlayCtx.fill();
+          overlayCtx.strokeStyle = '#ffffff';
+          overlayCtx.lineWidth = 1;
+          overlayCtx.stroke();
+        });
+        
+        detectGesture();
+        statusElement.textContent = `Gesture: ${currentGesture}`;
+        statusElement.style.color = '#00ff00';
+      } else {
+        handLandmarks = null;
+        currentGesture = 'none';
+        statusElement.textContent = 'No hand detected';
+        statusElement.style.color = '#ff6b6b';
+      }
+      
+      overlayCtx.restore();
+    }
+
+    function detectGesture() {
+      if (!handLandmarks) return;
+
+      const thumb = handLandmarks[4];
+      const index = handLandmarks[8];
+      const middle = handLandmarks[12];
+      const ring = handLandmarks[16];
+      const pinky = handLandmarks[20];
+      const wrist = handLandmarks[0];
+      const indexBase = handLandmarks[5];
+
+      // Calculate distances
+      const pinchDist = Math.hypot(thumb.x - index.x, thumb.y - index.y);
+      const indexTip = Math.hypot(index.x - indexBase.x, index.y - indexBase.y);
+      const middleExtended = middle.y < handLandmarks[9].y;
+      const ringExtended = ring.y < handLandmarks[13].y;
+      const pinkyExtended = pinky.y < handLandmarks[17].y;
+      const indexExtended = index.y < indexBase.y;
+      const thumbUp = thumb.y < wrist.y && index.y > handLandmarks[6].y;
+
+      // Gesture detection
+      if (thumbUp && !indexExtended) {
+        currentGesture = 'thumbsup';
+      } else if (pinchDist < 0.05) {
+        currentGesture = 'pinch';
+      } else if (indexExtended && middleExtended && ringExtended && pinkyExtended) {
+        currentGesture = 'open';
+      } else if (!indexExtended && !middleExtended && !ringExtended && !pinkyExtended) {
+        currentGesture = 'fist';
+      } else {
+        currentGesture = 'none';
+      }
+
+      handleGesture();
+    }
+
+    function handleGesture() {
+      if (!handLandmarks) return;
+
+      const index = handLandmarks[8];
+      const handX = (index.x - 0.5) * 10;
+      const handY = -(index.y - 0.5) * 7;
+
+      // Reset all selections
+      blocks.forEach(b => {
+        if (!b.userData.grabbed) {
+          b.userData.selected = false;
+          b.scale.set(1, 1, 1);
+        }
+      });
+
+      // Find nearest block
+      let nearestBlock = null;
+      let minDist = Infinity;
+      blocks.forEach(block => {
+        if (!block.userData.exploding) {
+          const dist = Math.hypot(block.position.x - handX, block.position.y - handY);
+          if (dist < minDist) {
+            minDist = dist;
+            nearestBlock = block;
+          }
+        }
+      });
+
+      if (currentGesture === 'open' && nearestBlock) {
+        nearestBlock.userData.selected = true;
+        nearestBlock.scale.set(1.2, 1.2, 1.2);
+        selectedBlock = nearestBlock;
+        if (grabbedBlock) {
+          grabbedBlock.userData.grabbed = false;
+          grabbedBlock = null;
+        }
+      } else if (currentGesture === 'pinch' && selectedBlock) {
+        selectedBlock.userData.grabbed = true;
+        selectedBlock.position.x = handX;
+        selectedBlock.position.y = handY;
+        grabbedBlock = selectedBlock;
+      } else if (currentGesture === 'fist' && selectedBlock && !selectedBlock.userData.exploding) {
+        selectedBlock.userData.exploding = true;
+        selectedBlock.userData.explodeTime = 0;
+        selectedBlock = null;
+      } else if (currentGesture === 'thumbsup' && selectedBlock && !selectedBlock.userData.exploding) {
+        duplicateBlock(selectedBlock);
+      } else if (currentGesture === 'none' && grabbedBlock) {
+        grabbedBlock.userData.grabbed = false;
+        grabbedBlock = null;
+      }
+    }
+
+    function duplicateBlock(block) {
+      const geometry = new THREE.BoxGeometry(1, 1, 1);
+      const material = new THREE.MeshStandardMaterial({ 
+        color: block.material.color,
+        roughness: 0.5,
+        metalness: 0.2
+      });
+      const newBlock = new THREE.Mesh(geometry, material);
+      newBlock.position.copy(block.position);
+      newBlock.position.x += 1.5;
+      newBlock.castShadow = true;
+      newBlock.userData = { 
+        selected: false, 
+        grabbed: false,
+        originalY: 0,
+        exploding: false,
+        explodeTime: 0
+      };
+      scene.add(newBlock);
+      blocks.push(newBlock);
+    }
+
+    // Camera setup
+    const cameraObj = new Camera(videoElement, {
+      onFrame: async () => {
+        await hands.send({ image: videoElement });
+      },
+      width: 640,
+      height: 480
+    });
+
+    cameraObj.start().then(() => {
+      loadingElement.style.display = 'none';
+      overlayCanvas.width = 320;
+      overlayCanvas.height = 240;
+    });
+
+    // Animation loop
+    function animate() {
+      requestAnimationFrame(animate);
+
+      blocks.forEach((block, i) => {
+        if (!block.userData.grabbed && !block.userData.exploding) {
+          block.rotation.x += 0.01;
+          block.rotation.y += 0.01;
+          block.position.y = Math.sin(Date.now() * 0.001 + i) * 0.3;
+        }
+
+        if (block.userData.exploding) {
+          block.userData.explodeTime += 0.05;
+          const t = block.userData.explodeTime;
+          block.scale.set(1 + t * 2, 1 + t * 2, 1 + t * 2);
+          block.material.opacity = Math.max(0, 1 - t);
+          block.material.transparent = true;
+          
+          if (t > 1) {
+            scene.remove(block);
+            blocks.splice(blocks.indexOf(block), 1);
+          }
+        }
+      });
+
+      renderer.render(scene, camera);
+    }
+
+    animate();
+
+    // Responsive
+    window.addEventListener('resize', () => {
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+  </script>
+</body>
+</html>
